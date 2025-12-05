@@ -63,6 +63,9 @@ dependencies {
     
     // Coroutines for async operations
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    // Embedded HTTP server for webhook callbacks
+    implementation("org.nanohttpd:nanohttpd:2.3.1")
     
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

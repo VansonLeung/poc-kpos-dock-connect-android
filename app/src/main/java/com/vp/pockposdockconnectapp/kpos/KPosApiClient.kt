@@ -1,11 +1,14 @@
 package com.vp.pockposdockconnectapp.kpos
 
+import android.util.Log
 import com.vp.pockposdockconnectapp.kpos.api.KPosApiService
 import com.vp.pockposdockconnectapp.kpos.api.KPosConfig
 import com.vp.pockposdockconnectapp.kpos.api.KPosHttpClient
+import com.vp.pockposdockconnectapp.kpos.callback.KPosCallbackMonitor
 import com.vp.pockposdockconnectapp.kpos.model.*
 import com.vp.pockposdockconnectapp.kpos.util.KPosCrypto
 import com.vp.pockposdockconnectapp.kpos.util.KPosFormatUtils
+import java.io.IOException
 
 /**
  * KPOS API Client - Main Entry Point
@@ -46,6 +49,9 @@ class KPosApiClient private constructor(
      */
     val isSignedIn: Boolean
         get() = platformPublicKey != null && appPrivateKey != null
+
+    private val configCallbackUrl: String? = config.defaultCallbackUrl?.takeIf { it.isNotBlank() }
+    private val localCallbackUrl: String? = initializeLocalCallbackUrl()?.takeIf { it.isNotBlank() }
 
     // ==========================================================================
     // Authentication
@@ -97,7 +103,11 @@ class KPosApiClient private constructor(
             outTradeNo = outTradeNo,
             amountCents = amountCents,
             tipAmountCents = tipAmountCents,
-            callbackUrl = callbackUrl ?: config.defaultCallbackUrl
+            callbackUrl = resolveCallbackUrl(callbackUrl).also {
+                if (config.debugLogging) {
+                    Log.d(TAG, "Sale request outTradeNo=$outTradeNo callbackUrl=${it ?: "<none>"}")
+                }
+            }
         )
         return executeTransaction { apiService.sales(request) }
     }
@@ -511,12 +521,58 @@ class KPosApiClient private constructor(
         return platformPublicKey?.let { KPosCrypto.encrypt(password, it) }
     }
 
+    private fun initializeLocalCallbackUrl(): String? {
+        if (!config.enableLocalCallbackServer) return null
+        return try {
+            val endpoint = KPosCallbackMonitor.start(
+                port = config.callbackServerPort,
+                path = config.callbackServerPath
+            )
+            if (config.debugLogging) {
+                Log.i(TAG, "Local callback server ready url=${endpoint.url ?: "N/A"}")
+            }
+            endpoint.url
+        } catch (e: IOException) {
+            if (config.debugLogging) {
+                Log.w(TAG, "Unable to start local callback server: ${e.message}", e)
+            }
+            null
+        } catch (e: Exception) {
+            if (config.debugLogging) {
+                Log.w(TAG, "Callback server error: ${e.message}", e)
+            }
+            null
+        }
+    }
+
+    private fun resolveCallbackUrl(overrideUrl: String?): String? {
+        val resolved = overrideUrl?.takeIf { it.isNotBlank() }
+            ?: configCallbackUrl
+            ?: localCallbackUrl
+        if (config.debugLogging) {
+            val source = when {
+                overrideUrl?.isNotBlank() == true -> "override"
+                configCallbackUrl != null -> "config"
+                localCallbackUrl != null -> "local"
+                else -> "none"
+            }
+            Log.d(TAG, "Resolved callbackUrl source=$source value=${resolved ?: "<none>"}")
+        }
+        return resolved
+    }
+
     private suspend fun executeTransaction(
         apiCall: suspend () -> KPosResponse<TransactionData>
     ): Result<TransactionData> {
         val response = apiCall()
-        return if (response.isSuccess && response.data != null) {
-            Result.success(response.data)
+        return if (response.isSuccess) {
+            response.data?.let { Result.success(it) }
+                ?: Result.failure(
+                    KPosException(
+                        KPosException.ASYNC_CALLBACK_PENDING,
+                        "Awaiting callback result from terminal"
+                    )
+                )
         } else {
             Result.failure(KPosException(response.code, response.message))
         }
@@ -527,6 +583,7 @@ class KPosApiClient private constructor(
     // ==========================================================================
 
     companion object {
+        private const val TAG = "KPosApiClient"
         /**
          * Create a new KPosApiClient with the given credentials
          * 
@@ -539,11 +596,21 @@ class KPosApiClient private constructor(
             appId: String,
             appSecret: String,
             baseUrl: String = KPosConfig.DEFAULT_BASE_URL,
-            debugLogging: Boolean = false
+            debugLogging: Boolean = false,
+            defaultCallbackUrl: String? = null,
+            actionCallbackUrl: String? = null,
+            enableLocalCallbackServer: Boolean = true,
+            callbackServerPort: Int = KPosConfig.DEFAULT_LOCAL_CALLBACK_PORT,
+            callbackServerPath: String = KPosConfig.DEFAULT_LOCAL_CALLBACK_PATH
         ): KPosApiClient {
             val config = KPosConfig.builder(appId, appSecret)
                 .baseUrl(baseUrl)
                 .debugLogging(debugLogging)
+                .defaultCallbackUrl(defaultCallbackUrl)
+                .actionCallbackUrl(actionCallbackUrl)
+                .enableLocalCallbackServer(enableLocalCallbackServer)
+                .callbackServerPort(callbackServerPort)
+                .callbackServerPath(callbackServerPath)
                 .build()
 
             val apiService = KPosHttpClient(config)
@@ -579,5 +646,6 @@ class KPosException(
     companion object {
         // Client-side error codes
         const val NOT_SIGNED_IN = -2001
+        const val ASYNC_CALLBACK_PENDING = -2002
     }
 }

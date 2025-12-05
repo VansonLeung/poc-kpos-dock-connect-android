@@ -1,5 +1,6 @@
 package com.vp.pockposdockconnectapp.kpos.model
 
+import com.google.gson.annotations.SerializedName
 import com.vp.pockposdockconnectapp.kpos.KPosEnums
 import com.vp.pockposdockconnectapp.kpos.KPosEnums.PayResult
 import com.vp.pockposdockconnectapp.kpos.KPosEnums.PayMethod
@@ -59,6 +60,7 @@ data class SignInData(
  * Common transaction result data from query/callback
  */
 data class TransactionData(
+    @SerializedName(value = "outTradeNo", alternate = ["outTradeNO"])
     val outTradeNo: String,
     val transactionNo: String? = null,      // For QR code & Octopus transactions
     val refNo: String? = null,              // For card transactions

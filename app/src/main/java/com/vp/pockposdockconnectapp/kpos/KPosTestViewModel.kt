@@ -5,9 +5,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vp.pockposdockconnectapp.kpos.KPosEnums.PayResult
+import com.vp.pockposdockconnectapp.kpos.callback.KPosCallbackEvent
+import com.vp.pockposdockconnectapp.kpos.callback.KPosCallbackMonitor
+import com.vp.pockposdockconnectapp.kpos.callback.KPosCallbackServer
 import com.vp.pockposdockconnectapp.kpos.model.*
 import com.vp.pockposdockconnectapp.kpos.util.KPosFormatUtils
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 /**
  * ViewModel for KPOS API Testing
@@ -44,6 +50,31 @@ class KPosTestViewModel : ViewModel() {
     // Last transaction data for reference
     var lastTransactionData by mutableStateOf<TransactionData?>(null)
         private set
+
+    // Callback server state
+    var callbackServerRunning by mutableStateOf(KPosCallbackMonitor.isRunning())
+        private set
+
+    var callbackServerUrl by mutableStateOf(KPosCallbackMonitor.currentEndpoint()?.url)
+        private set
+
+    var callbackServerError by mutableStateOf<String?>(null)
+        private set
+
+    var callbackEvents by mutableStateOf<List<KPosCallbackEvent>>(KPosCallbackMonitor.events.value)
+        private set
+
+    init {
+        viewModelScope.launch {
+            KPosCallbackMonitor.events.collectLatest { events ->
+                callbackEvents = events
+                events.lastOrNull()?.let { event ->
+                    event.transaction?.let { lastTransactionData = it }
+                    recordCallbackEvent(event)
+                }
+            }
+        }
+    }
     
     // ==========================================================================
     // Configuration
@@ -59,6 +90,7 @@ class KPosTestViewModel : ViewModel() {
         KPosTestConfig.appId = configAppId
         KPosTestConfig.appSecret = configAppSecret
         KPosTestConfig.debugLogging = configDebugLogging
+        KPosTestConfig.defaultCallbackUrl = callbackServerUrl
         
         // Recreate client with new config
         client = KPosTestConfig.createClient()
@@ -439,7 +471,15 @@ class KPosTestViewModel : ViewModel() {
                 ))
             },
             onFailure = { error ->
-                throw error
+                if (error is KPosException && error.code == KPosException.ASYNC_CALLBACK_PENDING) {
+                    formatResponse("$operation Pending", mapOf(
+                        "status" to "Awaiting callback result",
+                        "message" to (error.message ?: ""),
+                        "hint" to "Monitor Callback panel for updates"
+                    ))
+                } else {
+                    throw error
+                }
             }
         )
     }
@@ -462,5 +502,91 @@ class KPosTestViewModel : ViewModel() {
     
     fun generateOrderNumber(prefix: String = ""): String {
         return KPosFormatUtils.generateOrderNumber(prefix)
+    }
+
+    private fun recordCallbackEvent(event: KPosCallbackEvent) {
+        val transaction = event.transaction
+        val formatter = java.text.SimpleDateFormat("HH:mm:ss.SSS")
+        val payResult = transaction?.payResultEnum
+        val (title, status, errorMessage) = when (payResult) {
+            PayResult.SUCCESS -> Triple("Callback Success", "Sale completed", null)
+            PayResult.FAILED -> Triple("Callback Failed", "Sale failed", transaction?.reason)
+            PayResult.CANCELLED -> Triple("Callback Cancelled", "User cancelled transaction", transaction?.reason)
+            PayResult.TIMEOUT -> Triple("Callback Timeout", "Transaction timed out", transaction?.reason)
+            PayResult.REFUNDED -> Triple("Callback Refunded", "Transaction refunded", transaction?.reason)
+            PayResult.VOIDED -> Triple("Callback Voided", "Transaction voided", transaction?.reason)
+            PayResult.PENDING -> Triple("Callback Pending", "Transaction still processing", transaction?.reason)
+            else -> Triple("Callback Update", "Status updated", transaction?.reason)
+        }
+
+        statusMessage = status
+        lastError = errorMessage?.takeIf { it.isNotBlank() }
+
+        val detailBuilder = buildString {
+            appendLine("=== $title ===")
+            appendLine("Time: ${formatter.format(java.util.Date(event.receivedAt))}")
+            transaction?.let {
+                appendLine("outTradeNo: ${it.outTradeNo}")
+                appendLine("payResult: ${it.payResult} (${payResult?.name ?: "UNKNOWN"})")
+                appendLine("payAmount: ${it.payAmount}")
+                appendLine("payMethod: ${it.payMethod}")
+                appendLine("transactionType: ${it.transactionType}")
+                it.reason?.takeIf { reason -> reason.isNotBlank() }?.let { reason ->
+                    appendLine("reason: $reason")
+                }
+                it.refNo?.takeIf { ref -> ref.isNotBlank() }?.let { ref ->
+                    appendLine("refNo: $ref")
+                }
+            }
+            appendLine()
+            appendLine("Raw Body:")
+            appendLine(event.rawBody)
+        }
+
+        lastResponse = detailBuilder
+    }
+
+    fun startCallbackListener(
+        port: Int = KPosCallbackServer.DEFAULT_PORT,
+        path: String = KPosCallbackServer.DEFAULT_PATH
+    ) {
+        if (callbackServerRunning) {
+            callbackServerUrl = KPosCallbackMonitor.currentEndpoint()?.url
+            callbackServerError = null
+            return
+        }
+        try {
+            val endpoint = KPosCallbackMonitor.start(port, path)
+            callbackServerRunning = true
+            callbackServerUrl = endpoint.url
+            callbackServerError = null
+            KPosTestConfig.defaultCallbackUrl = endpoint.url
+            client = null
+            isSignedIn = false
+            statusMessage = "Callback listener running. Please sign in again."
+        } catch (e: IOException) {
+            callbackServerRunning = false
+            callbackServerError = e.message ?: "Unable to start callback listener"
+        } catch (e: Exception) {
+            callbackServerRunning = false
+            callbackServerError = e.message ?: "Unable to start callback listener"
+        }
+    }
+
+    fun stopCallbackListener() {
+        if (!callbackServerRunning) return
+        KPosCallbackMonitor.stop()
+        callbackServerRunning = false
+        callbackServerUrl = null
+        callbackServerError = null
+        callbackEvents = emptyList()
+        if (KPosTestConfig.defaultCallbackUrl != null) {
+            KPosTestConfig.defaultCallbackUrl = null
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        stopCallbackListener()
     }
 }

@@ -16,16 +16,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vp.pockposdockconnectapp.kpos.callback.KPosCallbackEvent
 import com.vp.pockposdockconnectapp.kpos.KPosTestConfig
 import com.vp.pockposdockconnectapp.kpos.KPosTestViewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * KPOS API Test Screen
@@ -219,6 +225,9 @@ private fun ConfigPanel(viewModel: KPosTestViewModel) {
         }
     }
     
+    Spacer(modifier = Modifier.height(24.dp))
+    CallbackMonitorPanel(viewModel)
+    
     Spacer(modifier = Modifier.height(16.dp))
     
     Card(
@@ -232,6 +241,156 @@ private fun ConfigPanel(viewModel: KPosTestViewModel) {
             Text("Manager Password: ${KPosTestConfig.testManagerPassword}", fontSize = 12.sp)
         }
     }
+}
+
+@Composable
+private fun CallbackMonitorPanel(viewModel: KPosTestViewModel) {
+    SectionTitle("Callback Listener (Webhook)")
+    Text(
+        "Start a lightweight HTTP server on this device and forward the URL to KPOS as callbackUrl.",
+        fontSize = 14.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Button(
+            onClick = { viewModel.startCallbackListener() },
+            enabled = !viewModel.callbackServerRunning
+        ) {
+            Icon(Icons.Default.PlayArrow, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Start Listener")
+        }
+        OutlinedButton(
+            onClick = { viewModel.stopCallbackListener() },
+            enabled = viewModel.callbackServerRunning
+        ) {
+            Icon(Icons.Default.Stop, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Stop")
+        }
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    val statusColor = if (viewModel.callbackServerRunning) Color(0xFF4CAF50) else MaterialTheme.colorScheme.onSurfaceVariant
+    Text(
+        text = if (viewModel.callbackServerRunning) "Status: Listening" else "Status: Stopped",
+        color = statusColor,
+        fontWeight = FontWeight.SemiBold
+    )
+
+    val clipboard = LocalClipboardManager.current
+    viewModel.callbackServerUrl?.let { url ->
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = url,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = { clipboard.setText(AnnotatedString(url)) }) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copy URL")
+            }
+        }
+    } ?: run {
+        if (viewModel.callbackServerRunning) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                "Listener running. Unable to determine LAN IP, please set callback URL manually.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
+    viewModel.callbackServerError?.let { error ->
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = error,
+            color = Color(0xFFFF5722),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+
+    val recentEvents = viewModel.callbackEvents.asReversed().take(3)
+
+    if (recentEvents.isNotEmpty()) {
+        Spacer(modifier = Modifier.height(16.dp))
+        Text("Recent Callbacks", fontWeight = FontWeight.Bold)
+        Spacer(modifier = Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            recentEvents.forEach { event ->
+                CallbackEventCard(event)
+            }
+        }
+    } else if (viewModel.callbackServerRunning) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            "Waiting for callback payloads...",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun CallbackEventCard(event: KPosCallbackEvent) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(4.dp))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = "Received ${formatCallbackTime(event.receivedAt)}",
+                fontWeight = FontWeight.SemiBold
+            )
+            event.response?.let { response ->
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Code: ${response.code} ${response.message.orEmpty()}", fontSize = 12.sp)
+            }
+            event.transaction?.let { txn ->
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    "Order: ${txn.outTradeNo} | Result: ${txn.payResult}",
+                    fontSize = 12.sp
+                )
+                txn.transactionNo?.let {
+                    Text("TxnNo: $it", fontSize = 12.sp)
+                }
+                txn.refNo?.let {
+                    Text("RefNo: $it", fontSize = 12.sp)
+                }
+            }
+            if (event.rawBody.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Raw Payload", fontWeight = FontWeight.Medium, fontSize = 12.sp)
+                Spacer(modifier = Modifier.height(2.dp))
+                val preview = if (event.rawBody.length > 600) {
+                    event.rawBody.take(600) + "..."
+                } else {
+                    event.rawBody
+                }
+                Text(
+                    text = preview,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+}
+
+private fun formatCallbackTime(timestamp: Long): String {
+    val formatter = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+    return formatter.format(Date(timestamp))
 }
 
 @Composable

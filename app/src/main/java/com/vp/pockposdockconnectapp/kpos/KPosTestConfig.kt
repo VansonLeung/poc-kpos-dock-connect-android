@@ -1,5 +1,7 @@
 package com.vp.pockposdockconnectapp.kpos
 
+import com.vp.pockposdockconnectapp.kpos.api.KPosConfig
+
 /**
  * KPOS Test Configuration
  * 
@@ -47,6 +49,17 @@ object KPosTestConfig {
      * KPOS will call this URL when a transaction completes
      */
     var defaultCallbackUrl: String? = null
+
+    /**
+     * Automatically start the embedded callback server and use its URL
+     */
+    var enableLocalCallbackServer: Boolean = true
+
+    /**
+     * Local callback server port and path
+     */
+    var callbackServerPort: Int = KPosConfig.DEFAULT_LOCAL_CALLBACK_PORT
+    var callbackServerPath: String = KPosConfig.DEFAULT_LOCAL_CALLBACK_PATH
     
     // ==========================================================================
     // Debug Settings
@@ -101,7 +114,12 @@ object KPosTestConfig {
             appId = appId,
             appSecret = appSecret,
             baseUrl = baseUrl,
-            debugLogging = debugLogging
+            debugLogging = debugLogging,
+            defaultCallbackUrl = defaultCallbackUrl?.takeIf { it.isNotBlank() },
+            actionCallbackUrl = actionCallbackUrl?.takeIf { it.isNotBlank() },
+            enableLocalCallbackServer = enableLocalCallbackServer,
+            callbackServerPort = callbackServerPort,
+            callbackServerPath = callbackServerPath
         )
     }
     
@@ -114,6 +132,9 @@ object KPosTestConfig {
         appSecret = "3nexzW7klObmTW5dl5Z8weuBxxxxxxxxxxxxxxxxxx"
         actionCallbackUrl = null
         defaultCallbackUrl = null
+        enableLocalCallbackServer = true
+        callbackServerPort = KPosConfig.DEFAULT_LOCAL_CALLBACK_PORT
+        callbackServerPath = KPosConfig.DEFAULT_LOCAL_CALLBACK_PATH
         debugLogging = true
         timeoutMs = 120_000L
         defaultTestAmount = 100

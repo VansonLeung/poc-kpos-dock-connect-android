@@ -55,7 +55,22 @@ data class KPosConfig(
     /**
      * Kiosk mode action callback URL (required for Kiosk mode)
      */
-    val actionCallbackUrl: String? = null
+    val actionCallbackUrl: String? = null,
+
+    /**
+     * Automatically start and bind to the embedded callback server
+     */
+    val enableLocalCallbackServer: Boolean = false,
+
+    /**
+     * Local callback server port
+     */
+    val callbackServerPort: Int = DEFAULT_LOCAL_CALLBACK_PORT,
+
+    /**
+     * Local callback server path
+     */
+    val callbackServerPath: String = DEFAULT_LOCAL_CALLBACK_PATH
 ) {
     companion object {
         const val DEFAULT_BASE_URL = "http://10.0.0.114:18080"
@@ -63,6 +78,8 @@ data class KPosConfig(
         const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
         const val DEFAULT_READ_TIMEOUT_MS = 120_000L
         const val DEFAULT_RETRY_COUNT = 3
+        const val DEFAULT_LOCAL_CALLBACK_PORT = 27123
+        const val DEFAULT_LOCAL_CALLBACK_PATH = "/kpos/callback"
 
         /**
          * API endpoint paths
@@ -126,6 +143,9 @@ data class KPosConfig(
         private var retryCount: Int = DEFAULT_RETRY_COUNT
         private var defaultCallbackUrl: String? = null
         private var actionCallbackUrl: String? = null
+        private var enableLocalCallbackServer: Boolean = false
+        private var callbackServerPort: Int = DEFAULT_LOCAL_CALLBACK_PORT
+        private var callbackServerPath: String = DEFAULT_LOCAL_CALLBACK_PATH
 
         fun baseUrl(url: String) = apply { this.baseUrl = url }
         fun timeoutMs(timeout: Long) = apply { this.timeoutMs = timeout }
@@ -135,6 +155,12 @@ data class KPosConfig(
         fun retryCount(count: Int) = apply { this.retryCount = count }
         fun defaultCallbackUrl(url: String?) = apply { this.defaultCallbackUrl = url }
         fun actionCallbackUrl(url: String?) = apply { this.actionCallbackUrl = url }
+        fun enableLocalCallbackServer(enabled: Boolean) = apply { this.enableLocalCallbackServer = enabled }
+        fun callbackServerPort(port: Int) = apply { this.callbackServerPort = port }
+        fun callbackServerPath(path: String) = apply {
+            require(path.startsWith("/")) { "Callback path must start with '/'" }
+            this.callbackServerPath = path
+        }
 
         fun build(): KPosConfig {
             return KPosConfig(
@@ -147,7 +173,10 @@ data class KPosConfig(
                 debugLogging = debugLogging,
                 retryCount = retryCount,
                 defaultCallbackUrl = defaultCallbackUrl,
-                actionCallbackUrl = actionCallbackUrl
+                actionCallbackUrl = actionCallbackUrl,
+                enableLocalCallbackServer = enableLocalCallbackServer,
+                callbackServerPort = callbackServerPort,
+                callbackServerPath = callbackServerPath
             )
         }
     }
