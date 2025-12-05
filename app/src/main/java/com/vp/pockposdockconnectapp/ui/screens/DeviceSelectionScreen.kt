@@ -8,11 +8,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Api
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -54,6 +57,13 @@ sealed class MainMenuItem(
         icon = Icons.Default.Api,
         gradientColors = listOf(Color(0xFFFF9800), Color(0xFFE65100))
     )
+    
+    object IntentTester : MainMenuItem(
+        title = "KPOS Intent Tester",
+        subtitle = "Test KPOS Intent APIs",
+        icon = Icons.Default.Send,
+        gradientColors = listOf(Color(0xFF9C27B0), Color(0xFF6A1B9A))
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -61,7 +71,8 @@ sealed class MainMenuItem(
 fun DeviceSelectionScreen(
     onDeviceSelected: (String, Int) -> Unit,
     onPaymentTerminalSelected: () -> Unit,
-    onApiTestSelected: () -> Unit = {}
+    onApiTestSelected: () -> Unit = {},
+    onIntentTestSelected: () -> Unit = {}
 ) {
     val context = LocalContext.current
     
@@ -93,7 +104,8 @@ fun DeviceSelectionScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
-                .padding(16.dp),
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
@@ -124,11 +136,21 @@ fun DeviceSelectionScreen(
                 modifier = Modifier.fillMaxWidth()
             )
             
-            Spacer(modifier = Modifier.weight(1f))
+            // KPOS Intent Tester Card
+            MainMenuCard(
+                item = MainMenuItem.IntentTester,
+                onClick = onIntentTestSelected,
+                modifier = Modifier.fillMaxWidth()
+            )
+            
+            Spacer(modifier = Modifier.height(8.dp))
             
             // Info text
             Text(
-                text = "Payment Terminal mode connects to the Taxi Meter via USB2 port.\nDock Explorer allows testing individual Dock SDK modules.\nAPI Tester provides a UI for testing KPOS HTTP APIs.",
+                text = "Payment Terminal mode connects to the Taxi Meter via USB2 port.\n" +
+                       "Dock Explorer allows testing individual Dock SDK modules.\n" +
+                       "API Tester provides a UI for testing KPOS HTTP APIs.\n" +
+                       "Intent Tester provides a UI for testing KPOS Intent APIs.",
                 style = MaterialTheme.typography.bodySmall,
                 color = Color.White.copy(alpha = 0.5f),
                 textAlign = TextAlign.Center,

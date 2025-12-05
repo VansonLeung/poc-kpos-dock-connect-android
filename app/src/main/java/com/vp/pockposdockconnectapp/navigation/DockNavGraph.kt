@@ -6,6 +6,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
+import com.vp.pockposdockconnectapp.ui.intenttest.KPosIntentTestScreen
 import com.vp.pockposdockconnectapp.ui.screens.DeviceSelectionScreen
 import com.vp.pockposdockconnectapp.ui.screens.KPosApiTestScreen
 import com.vp.pockposdockconnectapp.ui.screens.ModuleScreen
@@ -28,6 +29,9 @@ fun DockNavGraph(navController: NavHostController) {
                 },
                 onApiTestSelected = {
                     navController.navigate(Screen.KPosApiTest.route)
+                },
+                onIntentTestSelected = {
+                    navController.navigate(Screen.KPosIntentTest.route)
                 }
             )
         }
@@ -43,6 +47,14 @@ fun DockNavGraph(navController: NavHostController) {
         composable(Screen.KPosApiTest.route) {
             KPosApiTestScreen(
                 onBackPressed = {
+                    navController.popBackStack()
+                }
+            )
+        }
+        
+        composable(Screen.KPosIntentTest.route) {
+            KPosIntentTestScreen(
+                onNavigateBack = {
                     navController.popBackStack()
                 }
             )

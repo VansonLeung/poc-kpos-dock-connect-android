@@ -28,6 +28,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        
+        <!-- KPayEntryActivity: Receives callbacks from KPOS app -->
+        <!-- Must be in .kp package as per KPOS documentation -->
+        <activity
+            android:name=".kp.KPayEntryActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
+        </activity>
+
     </application>
 
 </manifest>
