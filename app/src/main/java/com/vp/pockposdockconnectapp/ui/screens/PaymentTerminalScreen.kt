@@ -1,6 +1,5 @@
 package com.vp.pockposdockconnectapp.ui.screens
 
-import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.os.IBinder
-import android.os.RemoteException
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.newland.nsdk.dock.Dock
 import com.newland.nsdk.dock.DockException
 import com.newland.nsdk.dock.DockManager
@@ -29,7 +28,9 @@ import com.newland.nsdk.dock.DockUSB
 import com.newland.nsdk.dock.ServiceCallback
 import com.newland.nsdk.dock.model.USBInfo
 import com.vp.pockposdockconnectapp.protocol.MeterProtocol
-import com.vp.pockposdockconnectapp.utils.DeviceConfig
+import com.vp.pockposdockconnectapp.ui.viewmodel.PaymentTerminalViewModel
+import com.vp.pockposdockconnectapp.ui.viewmodel.PaymentTerminalViewModel.KPosState
+import com.vp.pockposdockconnectapp.ui.viewmodel.PaymentTerminalViewModel.SaleStatus
 import kotlinx.coroutines.*
 import java.text.SimpleDateFormat
 import java.util.*
@@ -56,10 +57,15 @@ enum class TerminalState {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PaymentTerminalScreen(
-    onBackPressed: () -> Unit
+    onBackPressed: () -> Unit,
+    paymentViewModel: PaymentTerminalViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val kposState = paymentViewModel.kposState
+    val saleStatus = paymentViewModel.saleStatus
+    val defaultCallbackUrl = paymentViewModel.defaultCallbackUrl
+    val kposError = paymentViewModel.lastError
     
     var terminalState by remember { mutableStateOf(TerminalState.DISCONNECTED) }
     var pendingAmount by remember { mutableStateOf(0) }
@@ -70,10 +76,165 @@ fun PaymentTerminalScreen(
     var usb by remember { mutableStateOf<DockUSB?>(null) }
     var isListening by remember { mutableStateOf(false) }
     var readJob by remember { mutableStateOf<Job?>(null) }
+    var handledSaleOutcomeId by remember { mutableStateOf<String?>(null) }
     
     val addLog: (String, TerminalLogLevel) -> Unit = { message, level ->
         logs.add(0, TerminalLogEntry(System.currentTimeMillis(), message, level))
         if (logs.size > 100) logs.removeLast()
+    }
+
+    val notifyMeterPaymentSuccess: (String) -> Unit = { transactionId ->
+        scope.launch(Dispatchers.IO) {
+            try {
+                val message = MeterProtocol.createPaymentSuccessMessage(transactionId)
+                val msgBytes = message.toByteArray()
+                val hexData = msgBytes.joinToString(" ") { String.format("%02X", it) }
+                addLog("TX raw [${msgBytes.size} bytes]: $hexData", TerminalLogLevel.INFO)
+                val usbPort = usb
+                if (usbPort == null) {
+                    addLog("USB not connected; unable to notify meter success", TerminalLogLevel.ERROR)
+                    return@launch
+                }
+                usbPort.write(msgBytes)
+                addLog("Sent PAYMENT_SUCCESS: $transactionId", TerminalLogLevel.SUCCESS)
+            } catch (e: Exception) {
+                addLog("Failed to notify meter success: ${e.message}", TerminalLogLevel.ERROR)
+            }
+        }
+    }
+
+    val notifyMeterPaymentFailure: (String) -> Unit = { reason ->
+        scope.launch(Dispatchers.IO) {
+            try {
+                val message = MeterProtocol.createPaymentFailedMessage(reason)
+                val msgBytes = message.toByteArray()
+                val hexData = msgBytes.joinToString(" ") { String.format("%02X", it) }
+                addLog("TX raw [${msgBytes.size} bytes]: $hexData", TerminalLogLevel.INFO)
+                val usbPort = usb
+                if (usbPort == null) {
+                    addLog("USB not connected; unable to notify meter failure", TerminalLogLevel.ERROR)
+                    return@launch
+                }
+                usbPort.write(msgBytes)
+                addLog("Sent PAYMENT_FAILED: $reason", TerminalLogLevel.WARNING)
+            } catch (e: Exception) {
+                addLog("Failed to notify meter failure: ${e.message}", TerminalLogLevel.ERROR)
+            }
+        }
+    }
+
+    val lastCallbackEvent = paymentViewModel.lastCallbackEvent
+
+    LaunchedEffect(saleStatus) {
+        when (val status = saleStatus) {
+            SaleStatus.Idle -> {
+                handledSaleOutcomeId = null
+            }
+            is SaleStatus.Processing -> {
+                terminalState = TerminalState.PROCESSING_PAYMENT
+                val phase = if (status.waitingForCallback) " (waiting for callback)" else ""
+                addLog("POS sale ${status.outTradeNo} in progress$phase", TerminalLogLevel.INFO)
+            }
+            is SaleStatus.Success -> {
+                val outcomeId = status.transaction.outTradeNo
+                if (handledSaleOutcomeId != outcomeId) {
+                    handledSaleOutcomeId = outcomeId
+                    val txnId = status.transaction.refNo
+                        ?: status.transaction.transactionNo
+                        ?: status.transaction.outTradeNo
+                    val amountCents = status.transaction.payAmount.toLongOrNull()
+                        ?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: pendingAmount
+                    val formattedAmount = MeterProtocol.formatAmount(amountCents)
+                    lastTransactionId = txnId
+                    pendingAmount = 0
+                    terminalState = TerminalState.PAYMENT_COMPLETE
+                    addLog("POS sale success ($formattedAmount, txn=$txnId)", TerminalLogLevel.SUCCESS)
+                    notifyMeterPaymentSuccess(txnId)
+                }
+            }
+            is SaleStatus.Failure -> {
+                val failureKey = status.outTradeNo
+                    ?: status.transaction?.outTradeNo
+                    ?: status.reason
+                    ?: "pos-failure"
+                if (handledSaleOutcomeId != failureKey) {
+                    handledSaleOutcomeId = failureKey
+                    val reason = status.reason ?: "Transaction failed"
+                    addLog("POS sale failed: $reason", TerminalLogLevel.ERROR)
+                    notifyMeterPaymentFailure(reason)
+                    terminalState = TerminalState.PAYMENT_REQUESTED
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(lastCallbackEvent) {
+        val callback = lastCallbackEvent ?: return@LaunchedEffect
+        val result = callback.transaction?.payResultEnum?.name ?: "UNKNOWN"
+        val outTradeNo = callback.transaction?.outTradeNo ?: "n/a"
+        addLog("Callback received: $result for $outTradeNo", TerminalLogLevel.INFO)
+    }
+
+    val signInToKPos: () -> Unit = {
+        addLog("Signing in to POS...", TerminalLogLevel.INFO)
+        paymentViewModel.signIn()
+    }
+
+    val startPosSale: () -> Unit = startSale@{
+        if (pendingAmount <= 0) {
+            addLog("No pending meter amount to collect", TerminalLogLevel.WARNING)
+            return@startSale
+        }
+        if (terminalState == TerminalState.DISCONNECTED) {
+            addLog("Connect to the dock before starting a sale", TerminalLogLevel.WARNING)
+            return@startSale
+        }
+        if (terminalState != TerminalState.PAYMENT_REQUESTED) {
+            addLog("Meter is not waiting for a payment", TerminalLogLevel.WARNING)
+            return@startSale
+        }
+        if (saleStatus is SaleStatus.Processing) {
+            addLog("Sale already in progress", TerminalLogLevel.INFO)
+            return@startSale
+        }
+        if (kposState != KPosState.READY) {
+            addLog("Sign in to POS before starting a sale", TerminalLogLevel.WARNING)
+            return@startSale
+        }
+        val usbPort = usb
+        if (usbPort == null) {
+            addLog("USB connection is not ready", TerminalLogLevel.ERROR)
+            return@startSale
+        }
+        addLog("Starting POS sale for ${MeterProtocol.formatAmount(pendingAmount)}", TerminalLogLevel.INFO)
+        paymentViewModel.startSale(pendingAmount)
+        scope.launch(Dispatchers.IO) {
+            try {
+                val message = MeterProtocol.createPaymentInitMessage(pendingAmount)
+                val msgBytes = message.toByteArray()
+                val hexData = msgBytes.joinToString(" ") { String.format("%02X", it) }
+                addLog("TX raw [${msgBytes.size} bytes]: $hexData", TerminalLogLevel.INFO)
+                usbPort.write(msgBytes)
+                addLog("Sent PAYMENT_INIT", TerminalLogLevel.SUCCESS)
+            } catch (e: Exception) {
+                addLog("Failed to init payment: ${e.message}", TerminalLogLevel.ERROR)
+            }
+        }
+    }
+
+    val retryPosSale: () -> Unit = retrySale@{
+        if (saleStatus !is SaleStatus.Failure) {
+            addLog("No failed sale to retry", TerminalLogLevel.INFO)
+            return@retrySale
+        }
+        addLog("Retrying POS sale", TerminalLogLevel.INFO)
+        paymentViewModel.retrySale()
+    }
+
+    val resetPosSaleState: () -> Unit = {
+        paymentViewModel.resetSaleStatus()
+        handledSaleOutcomeId = null
+        addLog("POS sale state cleared", TerminalLogLevel.INFO)
     }
     
     // Cleanup on dispose
@@ -283,77 +444,54 @@ fun PaymentTerminalScreen(
                         } catch (e: Exception) {
                             // Ignore
                         }
+                        pendingAmount = 0
+                        lastTransactionId = null
+                        resetPosSaleState()
                         terminalState = TerminalState.DISCONNECTED
                         addLog("Disconnected", TerminalLogLevel.INFO)
                     }
                 },
-                onInitPayment = {
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            // Send PAYMENT_INIT
-                            val message = MeterProtocol.createPaymentInitMessage(pendingAmount)
-                            val msgBytes = message.toByteArray()
-                            val hexData = msgBytes.joinToString(" ") { String.format("%02X", it) }
-                            addLog("TX raw [${msgBytes.size} bytes]: $hexData", TerminalLogLevel.INFO)
-                            usb?.write(msgBytes)
-                            addLog("Sent PAYMENT_INIT", TerminalLogLevel.SUCCESS)
-                            
-                            withContext(Dispatchers.Main) {
-                                terminalState = TerminalState.PROCESSING_PAYMENT
-                            }
-                        } catch (e: Exception) {
-                            addLog("Failed to init payment: ${e.message}", TerminalLogLevel.ERROR)
-                        }
-                    }
-                },
-                onCompletePayment = {
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            // Generate transaction ID
-                            val txnId = "TXN${System.currentTimeMillis()}"
-                            lastTransactionId = txnId
-                            
-                            // Send PAYMENT_SUCCESS
-                            val message = MeterProtocol.createPaymentSuccessMessage(txnId)
-                            val msgBytes = message.toByteArray()
-                            val hexData = msgBytes.joinToString(" ") { String.format("%02X", it) }
-                            addLog("TX raw [${msgBytes.size} bytes]: $hexData", TerminalLogLevel.INFO)
-                            usb?.write(msgBytes)
-                            addLog("Sent PAYMENT_SUCCESS: $txnId", TerminalLogLevel.SUCCESS)
-                            
-                            withContext(Dispatchers.Main) {
-                                terminalState = TerminalState.PAYMENT_COMPLETE
-                            }
-                        } catch (e: Exception) {
-                            addLog("Failed to complete payment: ${e.message}", TerminalLogLevel.ERROR)
-                        }
-                    }
-                },
+                onStartPayment = startPosSale,
                 onDeclinePayment = {
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            val message = MeterProtocol.createPaymentFailedMessage("Declined by user")
-                            val msgBytes = message.toByteArray()
-                            val hexData = msgBytes.joinToString(" ") { String.format("%02X", it) }
-                            addLog("TX raw [${msgBytes.size} bytes]: $hexData", TerminalLogLevel.INFO)
-                            usb?.write(msgBytes)
-                            addLog("Payment declined", TerminalLogLevel.WARNING)
-                            
-                            withContext(Dispatchers.Main) {
-                                terminalState = TerminalState.WAITING_FOR_PAYMENT_REQUEST
-                                pendingAmount = 0
-                            }
-                        } catch (e: Exception) {
-                            addLog("Failed to send decline: ${e.message}", TerminalLogLevel.ERROR)
-                        }
+                    if (pendingAmount <= 0) {
+                        addLog("No pending payment to decline", TerminalLogLevel.INFO)
+                    } else {
+                        notifyMeterPaymentFailure("Declined by driver")
+                        pendingAmount = 0
+                        lastTransactionId = null
+                        terminalState = TerminalState.WAITING_FOR_PAYMENT_REQUEST
+                        resetPosSaleState()
                     }
                 },
                 onReset = {
                     terminalState = TerminalState.WAITING_FOR_PAYMENT_REQUEST
                     pendingAmount = 0
                     lastTransactionId = null
+                    resetPosSaleState()
                     addLog("Terminal reset, waiting for new payment", TerminalLogLevel.INFO)
                 }
+            )
+            
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val canStartPosSale = pendingAmount > 0 &&
+                terminalState == TerminalState.PAYMENT_REQUESTED &&
+                kposState == KPosState.READY &&
+                saleStatus !is SaleStatus.Processing
+            val canRetryPosSale = saleStatus is SaleStatus.Failure
+
+            KPosControlCard(
+                kposState = kposState,
+                saleStatus = saleStatus,
+                defaultCallbackUrl = defaultCallbackUrl,
+                pendingAmount = pendingAmount,
+                canStartSale = canStartPosSale,
+                canRetrySale = canRetryPosSale,
+                lastError = kposError,
+                onSignIn = signInToKPos,
+                onStartSale = startPosSale,
+                onRetrySale = retryPosSale,
+                onResetSaleStatus = resetPosSaleState
             )
             
             Spacer(modifier = Modifier.height(16.dp))
@@ -456,8 +594,7 @@ fun TerminalControlButtons(
     terminalState: TerminalState,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
-    onInitPayment: () -> Unit,
-    onCompletePayment: () -> Unit,
+    onStartPayment: () -> Unit,
     onDeclinePayment: () -> Unit,
     onReset: () -> Unit
 ) {
@@ -493,13 +630,13 @@ fun TerminalControlButtons(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
-                        onClick = onInitPayment,
+                        onClick = onStartPayment,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
                     ) {
                         Icon(Icons.Default.CreditCard, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Init Payment")
+                        Text("Start POS Sale")
                     }
                     
                     Button(
@@ -515,28 +652,28 @@ fun TerminalControlButtons(
             }
             
             TerminalState.PROCESSING_PAYMENT -> {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = Color(0xFF4CAF50)
+                    )
+                    Text(
+                        text = "Waiting for POS callback...",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
                     Button(
-                        onClick = onCompletePayment,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
+                        onClick = onReset,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFC107))
                     ) {
-                        Icon(Icons.Default.Check, contentDescription = null)
+                        Icon(Icons.Default.Refresh, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Complete Payment")
-                    }
-                    
-                    Button(
-                        onClick = onDeclinePayment,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF44336))
-                    ) {
-                        Icon(Icons.Default.Cancel, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Fail")
+                        Text("Cancel / Reset")
                     }
                 }
             }
@@ -550,6 +687,139 @@ fun TerminalControlButtons(
                     Icon(Icons.Default.Refresh, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Ready for Next Payment")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun KPosControlCard(
+    kposState: KPosState,
+    saleStatus: SaleStatus,
+    defaultCallbackUrl: String?,
+    pendingAmount: Int,
+    canStartSale: Boolean,
+    canRetrySale: Boolean,
+    lastError: String?,
+    onSignIn: () -> Unit,
+    onStartSale: () -> Unit,
+    onRetrySale: () -> Unit,
+    onResetSaleStatus: () -> Unit
+) {
+    val kposStateText = when (kposState) {
+        KPosState.NOT_READY -> "Not signed in"
+        KPosState.SIGNING_IN -> "Signing in..."
+        KPosState.READY -> "Ready"
+        KPosState.PROCESSING_SALE -> "Processing sale"
+    }
+
+    val saleStatusText = when (saleStatus) {
+        SaleStatus.Idle -> "Idle"
+        is SaleStatus.Processing -> buildString {
+            append("Processing #${saleStatus.outTradeNo}")
+            if (saleStatus.waitingForCallback) append(" (waiting for callback)")
+        }
+        is SaleStatus.Success -> "Success #${saleStatus.transaction.outTradeNo}"
+        is SaleStatus.Failure -> "Failure: ${saleStatus.reason ?: "Unknown"}"
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1B5E20)),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "POS Session",
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "POS State: $kposStateText",
+                color = Color.White,
+                fontSize = 14.sp
+            )
+            Text(
+                text = "Sale Status: $saleStatusText",
+                color = Color.White,
+                fontSize = 14.sp
+            )
+            defaultCallbackUrl?.let {
+                Text(
+                    text = "Callback: $it",
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            } ?: Text(
+                text = "Callback server starting...",
+                color = Color.White.copy(alpha = 0.7f),
+                fontSize = 12.sp
+            )
+            if (pendingAmount > 0) {
+                Text(
+                    text = "Meter Amount: ${MeterProtocol.formatAmount(pendingAmount)}",
+                    color = Color(0xFFFFEB3B),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            if (lastError != null) {
+                Text(
+                    text = "Error: $lastError",
+                    color = Color(0xFFFF7043),
+                    fontSize = 12.sp
+                )
+            }
+            Button(
+                onClick = onSignIn,
+                modifier = Modifier.fillMaxWidth(),
+                enabled = kposState != KPosState.SIGNING_IN,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00796B))
+            ) {
+                Icon(Icons.Default.Login, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Sign In to POS")
+            }
+            Button(
+                onClick = onStartSale,
+                modifier = Modifier.fillMaxWidth(),
+                enabled = canStartSale,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
+            ) {
+                Icon(Icons.Default.CreditCard, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                val amountLabel = if (pendingAmount > 0) {
+                    " ${MeterProtocol.formatAmount(pendingAmount)}"
+                } else {
+                    ""
+                }
+                Text("Start POS Sale$amountLabel")
+            }
+            if (canRetrySale) {
+                Button(
+                    onClick = onRetrySale,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF9800))
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Retry Last Sale")
+                }
+            }
+            if (saleStatus !is SaleStatus.Idle) {
+                TextButton(
+                    onClick = onResetSaleStatus,
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("Reset POS State", color = Color.White)
                 }
             }
         }
